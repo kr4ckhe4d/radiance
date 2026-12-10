@@ -691,6 +691,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--ngram-vram-mib", { "4096" } }, { "--ngram-vram-card", { "1" } },
         { "--prefix-cache-save", { "/c.pcs" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
