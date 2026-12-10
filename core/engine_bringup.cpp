@@ -537,7 +537,7 @@ int Engine::copy_table_split(const uint8_t* src, int64_t n, int64_t foff, void**
         *why = "--ngram-vram-mib: no serving card to hold the table's first part";
         return RAD_E_INVAL;
     }
-    const int64_t want = std::min<int64_t>(cfg_.ngram_vram_mib * MiB, n);
+    const int64_t want = std::min<int64_t>(cfg_.ngram_vram_mib * kMiB, n);
     int64_t vram = 0;
     void* base = rad_dev_table_split_alloc(n, want, owner, &vram);
     if (!base) {
@@ -553,7 +553,7 @@ int Engine::copy_table_split(const uint8_t* src, int64_t n, int64_t foff, void**
         if (rc != RAD_OK) return fail(rc);
     }
     if (on_card > 0) {
-        const int64_t chunk = std::min<int64_t>(on_card, (int64_t)256 * MiB);
+        const int64_t chunk = std::min<int64_t>(on_card, (int64_t)256 * kMiB);
         void* stage = rad_dev_alloc(chunk, RAD_MEM_HOST_MAPPED);
         if (!stage) {
             *why = fmt("--ngram-vram-mib: a %s staging buffer: %s", humanb(chunk).c_str(),
