@@ -868,6 +868,19 @@ const std::vector<ConfigOpt>& config_opts() {
                     const std::string& dir = c.ngram_share_dir.empty() ? c.ngram_disk_dir : c.ngram_share_dir;
                     return dir.empty() ? v : v + "=" + dir;
                 }),
+        opt_int_z("--ngram-vram-mib", "N",
+                "with --ngram-placement ram and a card that reads the table,\n"
+                "                                    put its first N MiB in one card's VRAM and only the\n"
+                "                                    rest in pinned host memory: one range every card reads,\n"
+                "                                    the other cards over the peer link. For a card the\n"
+                "                                    model's split leaves VRAM on (the larger of two)",
+                &Config::ngram_vram_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int("--ngram-vram-card", "N",
+                "the device index that holds --ngram-vram-mib; -1 (default)\n"
+                "                                    picks the card with the most VRAM",
+                &Config::ngram_vram_card, -1, 63,
+                [](const Config& c) { return c.ngram_vram_card < 0 ? std::string("-1 (the largest)")
+                                                                   : num_s(c.ngram_vram_card); }),
         opt_flag("--weights-disk-tier",
                 "read weights that fit neither VRAM nor the host pool from the\n"
                 "                                    container on disk (O_DIRECT) -- the file tier, units on\n"

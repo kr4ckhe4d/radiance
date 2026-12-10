@@ -453,6 +453,9 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
         RAD_INFO("placement: n-gram table in pinned memory the cards read, %s in shared file %s, "
                  "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
                  s.filler ? "filled" : "reused (probes match)", since());
+    } else if (card && cfg_.ngram_vram_mib > 0) {
+        const int rc = copy_table_split(src, n, foff, &base, why);
+        if (rc != RAD_OK) return rc;
     } else if (card) {
         base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
         if (!base) {
@@ -507,6 +510,79 @@ int Engine::table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** o
              filled ? ", filled from the container" : "",
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     *out = c.base;
+    return RAD_OK;
+}
+
+/* --ngram-vram-mib: the card copy as one range every card reads, its first part on one card's
+ * VRAM (--ngram-vram-card, or the serving card with the most memory: under tensor parallelism the
+ * planner sizes every rank to the smallest card, so a larger one has VRAM no pool claims) and the
+ * rest in pinned host memory. The host part is filled in place by the host; the card's part
+ * through a pinned staging buffer, since the host cannot read it back for table_copy_fill's check.
+ * The container's mapping stays the host's view of the same bytes (engine_load.cpp). */
+int Engine::copy_table_split(const uint8_t* src, int64_t n, int64_t foff, void** out,
+                             std::string* why) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int owner = cfg_.ngram_vram_card;
+    if (owner < 0) {
+        int64_t best = -1;
+        for (const auto& r : ranks_) {
+            RadDeviceProps p{};
+            if (rad_dev_props(r->device, &p) == RAD_OK && p.vram_bytes > best) {
+                best = p.vram_bytes;
+                owner = r->device;
+            }
+        }
+    }
+    if (owner < 0) {
+        *why = "--ngram-vram-mib: no serving card to hold the table's first part";
+        return RAD_E_INVAL;
+    }
+    const int64_t want = std::min<int64_t>(cfg_.ngram_vram_mib * MiB, n);
+    int64_t vram = 0;
+    void* base = rad_dev_table_split_alloc(n, want, owner, &vram);
+    if (!base) {
+        *why = fmt("--ngram-vram-mib: %s on card %d and the rest in host memory: %s",
+                   humanb(want).c_str(), owner, rad_dev_last_error());
+        return RAD_E_NOMEM;
+    }
+    const int64_t on_card = std::min(vram, n);
+    auto fail = [&](int rc) { rad_dev_table_split_free(base, n); return rc; };
+    if (n > on_card) {
+        const int rc = table_copy_fill(*file_, src + on_card, n - on_card, foff + on_card,
+                                       static_cast<uint8_t*>(base) + on_card, why);
+        if (rc != RAD_OK) return fail(rc);
+    }
+    if (on_card > 0) {
+        const int64_t chunk = std::min<int64_t>(on_card, (int64_t)256 * MiB);
+        void* stage = rad_dev_alloc(chunk, RAD_MEM_HOST_MAPPED);
+        if (!stage) {
+            *why = fmt("--ngram-vram-mib: a %s staging buffer: %s", humanb(chunk).c_str(),
+                       rad_dev_last_error());
+            return fail(RAD_E_NOMEM);
+        }
+        const int prev = dev_current();
+        RadStream s = nullptr;
+        int rc = rad_dev_set(owner);
+        if (rc == RAD_OK) rc = rad_stream_create(&s, 0);
+        for (int64_t o = 0; rc == RAD_OK && o < on_card; o += chunk) {
+            const int64_t c = std::min(chunk, on_card - o);
+            rc = table_copy_fill(*file_, src + o, c, foff + o, static_cast<uint8_t*>(stage), why);
+            if (rc == RAD_OK) rc = rad_memcpy_async(static_cast<uint8_t*>(base) + o, stage, c, s);
+            if (rc == RAD_OK) rc = rad_stream_sync(s);
+            if (rc != RAD_OK && why->empty())
+                *why = fmt("--ngram-vram-mib: copying to card %d: %s", owner, rad_dev_last_error());
+        }
+        if (s) rad_stream_destroy(s);
+        rad_dev_free(stage, RAD_MEM_HOST_MAPPED);
+        (void)rad_dev_set(prev);
+        if (rc != RAD_OK) return fail(rc < 0 ? rc : RAD_E_DEVICE);
+    }
+    split_copies_.push_back({ base, n });
+    RAD_INFO("placement: n-gram table split, %s on card %d's VRAM and %s in pinned host memory, "
+             "one range every card reads, in %.1f s", humanb(on_card).c_str(), owner,
+             humanb(n - on_card).c_str(),
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    *out = base;
     return RAD_OK;
 }
 
@@ -644,6 +720,10 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
                           cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
+    /* --ngram-vram-mib: only the part past the card's lives in host memory (copy_table_split). */
+    if (cfg_.ngram_vram_mib > 0 && ngram_device)
+        need = align_up(std::max<int64_t>(ngram_bytes - cfg_.ngram_vram_mib * MiB, 0),
+                        (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
      * no host memory for the table; a weight under kTableShareMin beside it (the scale) is a

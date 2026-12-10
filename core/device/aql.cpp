@@ -4713,6 +4713,115 @@ int a_vmem_commit_host(void* addr, int64_t bytes) {
     return RAD_OK;
 }
 
+/* ---- a table split between one card's VRAM and host memory (DeviceBackend::table_split_alloc).
+ *
+ * One reservation, two mappings: [0, vram) a handle of card `owner`'s VRAM pool, [vram, bytes) a
+ * handle of the coarse-grained host pool (the one parking uses, read at the link's full rate).
+ * Every card is granted read/write on all of it, so a kernel on any rank reads one pointer: the
+ * owner's part locally or over the peer link, the host part over its own link; the CPU is granted
+ * the host part so it can fill it. Kept apart from g_vres/g_vmaps: no elastic pool owns it and no
+ * park may move it. */
+struct SplitTable { hsa_amd_vmem_alloc_handle_t hv{}, hh{}; int64_t vram = 0, host = 0, total = 0; };
+std::unordered_map<uintptr_t, SplitTable> g_split;
+
+void* a_table_split_alloc(int64_t bytes, int64_t vram_bytes, int owner, int64_t* vram_out) {
+    if (vram_out) *vram_out = 0;
+    if (bytes <= 0 || vram_bytes < 0 || owner < 0 || owner >= (int)G().dev.size()) {
+        device_set_error("table split: %lld bytes, %lld on card %d: invalid", (long long)bytes,
+                         (long long)vram_bytes, owner);
+        return nullptr;
+    }
+    const Dev& d = G().dev[(size_t)owner];
+    size_t gran = 0;
+    if (!vmem_maps_return(owner) ||
+        hsa_amd_memory_pool_get_info(d.vram, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_REC_GRANULE,
+                                     &gran) != HSA_STATUS_SUCCESS || gran == 0) {
+        device_set_error("table split: card %d has no virtual memory management", owner);
+        return nullptr;
+    }
+    hsa_amd_memory_pool_t* hpool = host_coarse_pool();
+    const int64_t g = align_up(std::max<int64_t>((int64_t)gran, (int64_t)RAD_ALIGN_POOL),
+                               (int64_t)RAD_ALIGN_POOL);
+    const int64_t total = align_up(bytes, g);
+    const int64_t vram = std::min(total, vram_bytes / g * g);
+    const int64_t host = total - vram;
+    if (host > 0 && !hpool) {
+        device_set_error("table split: no coarse-grained host memory pool for the %lld bytes "
+                         "past the card's part", (long long)host);
+        return nullptr;
+    }
+    if (vram > 0 && !card_has_room(owner, vram, "table split")) return nullptr;
+    void* p = nullptr;
+    if (hsa_amd_vmem_address_reserve_align(&p, (size_t)total, 0, (uint64_t)g, 0) !=
+            HSA_STATUS_SUCCESS || !p) {
+        device_set_error("table split: %lld bytes of address space could not be reserved",
+                         (long long)total);
+        return nullptr;
+    }
+    SplitTable t;
+    t.vram = vram; t.host = host; t.total = total;
+    auto undo = [&](const char* what) {
+        if (t.vram > 0 && t.hv.handle) (void)hsa_amd_vmem_unmap(p, (size_t)t.vram);
+        if (t.host > 0 && t.hh.handle) (void)hsa_amd_vmem_unmap((char*)p + t.vram, (size_t)t.host);
+        if (t.hv.handle) (void)hsa_amd_vmem_handle_release(t.hv);
+        if (t.hh.handle) (void)hsa_amd_vmem_handle_release(t.hh);
+        (void)hsa_amd_vmem_address_free(p, (size_t)total);
+        device_set_error("table split: %s (%lld bytes on card %d, %lld in host memory)", what,
+                         (long long)vram, owner, (long long)host);
+        return nullptr;
+    };
+    if (vram > 0) {
+        if (!create_handle(owner, d.vram, vram, &t.hv)) { t.hv = {}; return undo("the card's memory could not be had"); }
+        if (hsa_amd_vmem_map(p, (size_t)vram, 0, t.hv, 0) != HSA_STATUS_SUCCESS) {
+            (void)hsa_amd_vmem_handle_release(t.hv); t.hv = {};
+            return undo("the card's part could not be mapped");
+        }
+    }
+    if (host > 0) {
+        if (hsa_amd_vmem_handle_create(*hpool, (size_t)host, MEMORY_TYPE_NONE, 0, &t.hh) !=
+                HSA_STATUS_SUCCESS) { t.hh = {}; return undo("host memory could not be had"); }
+        if (hsa_amd_vmem_map((char*)p + vram, (size_t)host, 0, t.hh, 0) != HSA_STATUS_SUCCESS) {
+            (void)hsa_amd_vmem_handle_release(t.hh); t.hh = {};
+            return undo("the host part could not be mapped");
+        }
+    }
+    std::vector<hsa_amd_memory_access_desc_t> acc;
+    for (const Dev& o : G().dev) acc.push_back({ HSA_ACCESS_PERMISSION_RW, o.agent });
+    if (vram > 0 && hsa_amd_vmem_set_access(p, (size_t)vram, acc.data(), acc.size()) !=
+            HSA_STATUS_SUCCESS)
+        return undo("every card could not be given access to the card's part (peer to peer)");
+    acc.push_back({ HSA_ACCESS_PERMISSION_RW, G().cpu });
+    if (host > 0 && hsa_amd_vmem_set_access((char*)p + vram, (size_t)host, acc.data(), acc.size()) !=
+            HSA_STATUS_SUCCESS)
+        return undo("every card and the host could not be given access to the host part");
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        g_split[(uintptr_t)p] = t;
+    }
+    loc_forget();
+    for (Dev& o : G().dev) o.host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    if (vram_out) *vram_out = vram;
+    return p;
+}
+
+void a_table_split_free(void* base, int64_t) {
+    SplitTable t;
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        auto it = g_split.find((uintptr_t)base);
+        if (it == g_split.end()) return;
+        t = it->second;
+        g_split.erase(it);
+    }
+    loc_forget();
+    /* Each mapping goes as it was made: the driver does not unmap a range spanning two. */
+    if (t.vram > 0) (void)hsa_amd_vmem_unmap(base, (size_t)t.vram);
+    if (t.host > 0) (void)hsa_amd_vmem_unmap((char*)base + t.vram, (size_t)t.host);
+    if (t.hv.handle) (void)hsa_amd_vmem_handle_release(t.hv);
+    if (t.hh.handle) (void)hsa_amd_vmem_handle_release(t.hh);
+    (void)hsa_amd_vmem_address_free(base, (size_t)t.total);
+}
+
 int a_vmem_swap(void* a, void* b, int64_t bytes) {
     if (!a || !b || bytes <= 0) return RAD_E_INVAL;
     const int da = vres_ord(a), db = vres_ord(b);
@@ -5432,6 +5541,8 @@ const DeviceBackend* aql_backend_if_present(void) {
             g_aql.vmem_commit_host = a_vmem_commit_host;
             g_aql.vmem_swap = a_vmem_swap;
         }
+        g_aql.table_split_alloc = a_table_split_alloc;
+        g_aql.table_split_free = a_table_split_free;
         g_aql.tape_begin = a_tape_begin;
         g_aql.tape_mark = a_tape_mark;
         g_aql.tape_pause = a_tape_pause;

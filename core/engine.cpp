@@ -1216,6 +1216,8 @@ Engine::~Engine() {
         table_files_.clear();
         for (void* p : card_copies_) rad_dev_free(p, RAD_MEM_HOST_MAPPED);
         card_copies_.clear();
+        for (const auto& sc : split_copies_) rad_dev_table_split_free(sc.first, sc.second);
+        split_copies_.clear();
     }
     for (TableShare& t : table_shares_) table_share_close(&t);
     table_shares_.clear();

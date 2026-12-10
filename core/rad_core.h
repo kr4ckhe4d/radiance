@@ -1115,6 +1115,12 @@ struct Config {
      * from the container at the first start, instead of from the container (a faster drive than
      * the model's). Empty: from the container. */
     std::string    ngram_disk_dir;
+    /* --ngram-vram-mib: with a pinned copy the cards read (ngram-placement ram), the first N MiB of
+     * it on one card's VRAM and only the rest in host memory, one virtual range every card reads
+     * (DeviceBackend::table_split_alloc). 0 is off. --ngram-vram-card: that card's device index,
+     * -1 for the one with the most VRAM. */
+    int64_t        ngram_vram_mib  = 0;
+    int            ngram_vram_card = -1;
     TablePlacement embedding_resolved  = TablePlacement::Vram;
     TablePlacement ngram_resolved      = TablePlacement::Disk;
     /* Set by the resolver: pinned host MiB per rank for the token embedding when it resolves to

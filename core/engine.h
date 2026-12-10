@@ -609,6 +609,10 @@ private:
      * over the link (`card`); with ram=DIR the pinned copy is a file other engines map too. */
     int copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, void** out,
                    std::string* why);
+    /* --ngram-vram-mib: copy_table's card copy split between one card's VRAM and pinned host
+     * memory (DeviceBackend::table_split_alloc), filled from the container. */
+    int copy_table_split(const uint8_t* src, int64_t n, int64_t foff, void** out,
+                         std::string* why);
     /* An auto-chosen pinned copy failed: move every rank's n-gram gather to the host. */
     bool ngram_gather_to_host();
     /* The table copies: locked ones as [base, base + bytes), pinned ones as rad_dev_alloc
@@ -616,6 +620,8 @@ private:
      * the ranks that read them are gone. */
     std::vector<TableCopy> table_copies_;
     std::vector<void*> card_copies_;
+    /* The split copies (--ngram-vram-mib), base and table bytes; rad_dev_table_split_free. */
+    std::vector<std::pair<void*, int64_t>> split_copies_;
     /* The files behind the card copies made under --ngram-placement ram=DIR. Closed after the
      * copies are freed, because the holder that leaves last deletes the file. */
     std::vector<TableShare> table_shares_;

@@ -452,6 +452,14 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- a table split between one card's VRAM and pinned host memory (--ngram-vram-mib): one
+     * virtual range of `bytes`, the first `vram_bytes` (rounded down to the granule) backed by
+     * card `owner`'s memory, the rest by coarse-grained host memory; every card can read all of
+     * it (the owner's part over the peer link), and the host can write the host part. The VRAM
+     * part is filled with a copy; nothing host-side may read it. Null on a backend without
+     * virtual memory management. `table_split_free` takes the base and `bytes` again. */
+    void*   (*table_split_alloc)(int64_t bytes, int64_t vram_bytes, int owner, int64_t* vram_out);
+    void    (*table_split_free)(void* base, int64_t bytes);
 };
 
 
@@ -860,6 +868,10 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes);
 /* Bytes backed by every VMem in the process, for Engine::start's receipt. VMem commits bypass the
  * rad_dev_alloc ledger, so without this the engine's accounting would miss the elastic pools. */
 int64_t rad_dev_vmem_committed(void);
+/* DeviceBackend::table_split_alloc / table_split_free; null with rad_dev_last_error() where the
+ * backend has none. `*vram_out` is the part on the card, after rounding. */
+void*   rad_dev_table_split_alloc(int64_t bytes, int64_t vram_bytes, int owner, int64_t* vram_out);
+void    rad_dev_table_split_free(void* base, int64_t bytes);
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed

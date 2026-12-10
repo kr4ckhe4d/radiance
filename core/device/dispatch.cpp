@@ -304,6 +304,18 @@ static int vmem_owner_of(const VMem* v) {
 
 int64_t rad_dev_vmem_committed(void) { return g_vmem_committed.load(std::memory_order_relaxed); }
 
+void* rad_dev_table_split_alloc(int64_t bytes, int64_t vram_bytes, int owner, int64_t* vram_out) {
+    if (!dev()->table_split_alloc) {
+        device_set_error("this device backend (%s) cannot split a table between VRAM and host "
+                         "memory: it has no virtual memory management", dev()->name);
+        return nullptr;
+    }
+    return dev()->table_split_alloc(bytes, vram_bytes, owner, vram_out);
+}
+void rad_dev_table_split_free(void* base, int64_t bytes) {
+    if (base && dev()->table_split_free) dev()->table_split_free(base, bytes);
+}
+
 /* Both checks: a backend may have the entries on a driver with no virtual memory manager
  * (granularity 0). Checking only the pointers would reserve a range that can never be backed. */
 bool    VMem::supported()   { return dev()->vmem_reserve != nullptr && VMem::granularity() > 0; }

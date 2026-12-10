@@ -1885,9 +1885,14 @@ int Engine::load_weights() {
                     const int cs = copy_table((const uint8_t*)w.ptr, n, (int64_t)p0.offset, card,
                                               &copy, &why);
                     if (cs == RAD_OK) {
-                        void* on_card = card ? rad_dev_device_ptr(copy) : nullptr;
+                        /* A split copy (--ngram-vram-mib) is a device range every card reads,
+                         * partly in VRAM the host cannot read: the container's mapping stays the
+                         * host's view of the same bytes. */
+                        bool split = false;
+                        for (const auto& sc : split_copies_) split = split || sc.first == copy;
+                        void* on_card = card && !split ? rad_dev_device_ptr(copy) : nullptr;
                         w.ptr = on_card ? on_card : copy;
-                        w.host_ptr = copy;
+                        w.host_ptr = split ? w.host_ptr : copy;
                         r->mover.publish_mapped((rad_weight)i, w.ptr);
                         continue;   /* reported once, by copy_table, and not as mapped */
                     }
