@@ -119,3 +119,48 @@ LAN box (5950X, 60 GB) can build it with `docker/build.sh -s <host>`. Option B t
    that directory) and measure prefill and decode at 8K-118K. It needs only the user's OK for 19 GiB of NVMe space.
 2. If A leaves a real gap to pinned RAM, prototype **B** on this branch, building on the LAN box.
 3. Drop **D**: the n-gram distribution has no hot set worth the VRAM.
+
+## Results (2026-12-10)
+
+### A, the table on the NVMe: done, and it closes the gap
+
+`ngram-placement: disk=/mnt/fast/radiance-ngram` (the 19.07 GiB copy filled once in 41 s), both cards, 128K:
+decode 316 tok/s (253 from the SATA `.rad`), prefill ~8-10K tok/s from 8K to ~118K tokens (1.6-2K before), a
+~118K prompt in 15.7 s instead of 72 s, 4 streams 620 tok/s, locked RAM unchanged at 9.4 GiB. That is the speed
+the table pinned in RAM gave on one card. The router serves it.
+
+### B, one range split between the R9700's VRAM and pinned RAM: built, does not load on this PC
+
+Implemented on this branch (`--ngram-vram-mib N`, `--ngram-vram-card`): `DeviceBackend::table_split_alloc` reserves
+one virtual range, maps the owner card's VRAM handle over the first N MiB and a coarse-grained host handle over the
+rest, and grants every card access to all of it; `Engine::copy_table_split` fills it (the card's part through a
+pinned staging buffer). The kernel is unchanged. The image builds and all 200 host tests pass (`ef6fa338`).
+
+It cannot start here: granting the RX 9070 XT access fails. Standalone (`hsa_amd_vmem_*` in the same container,
+ROCm 10.1):
+
+| R9700 VRAM part | host part | 9070 XT access |
+|---|---|---|
+| 1-14.5 GiB | 0-0.25 GiB | ok |
+| 15 GiB | 0 | refused |
+| 10 GiB | 4 GiB | ok |
+| 12 GiB | 4 GiB | refused |
+
+The kernel logs `amdgpu 0000:03:00.0: validate_and_fence failed: -12` (and a WARNING from
+`amdgpu_bo_release_notify`) for each refusal: on the importing card, the peer VRAM it maps (a dma-buf import) and
+the coarse host memory both count against its GTT size, 15.2 GiB here (half the RAM). Every rank reads the whole
+table, so the 9070 XT must map all 19.07 GiB of it whatever the split, which never fits. Peer DMA itself works
+(`CONFIG_PCI_P2PDMA`, `CONFIG_HSA_AMD_P2P`, both cards on the CPU's root complex at PCIe 5.0 x16, full BARs): the
+owner reads its part at 340-430 GB/s, so the import is real P2P, not a copy to system memory.
+
+What would make it load: a larger GTT (`amdgpu.gttsize=` on the kernel command line, a reboot), or a host part made
+of locked user pages (which do not count) read through a second pointer, a kernel change. Neither is worth it now:
+
+- The 9070 XT reads the R9700's VRAM at 23-26 GB/s, the same as pinned RAM over its own link, so the split speeds up
+  only rank 1's reads.
+- A already reaches pinned-RAM speed, and B would lock ~4 GiB more RAM than A to free 19 GiB of NVMe.
+
+The idea worth keeping is per-rank halves: heads 0-7 are the table's first half and heads 8-15 the second, so if each
+rank gathered only its own heads (a change to how the PLE embedding is sliced under tensor parallelism), the R9700
+could hold its half (9.5 GiB) in its own VRAM with no peer mapping at all, and rank 0's half could stay on disk or in
+pinned RAM.
