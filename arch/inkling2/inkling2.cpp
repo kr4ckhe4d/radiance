@@ -569,14 +569,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     /* The release's own DSpark drafter (mtp.safetensors; a container converted with it names it
-     * draft.model_type `inkling2_dspark`) is not served, with or without speculation. */
-    if (!std::strcmp(rad_meta_gets(meta, "draft.model_type", ""), "inkling2_dspark")) {
+     * draft.model_type `inkling2_dspark`) is not served, with or without speculation.
+     * Local fork (kr4ckhe4d/radiance, inkling-dspark-ignore): upstream refuses such a container
+     * outright. Here the trunk is served and the drafter's tensors are left unread, so the int8
+     * build (gostar77/inkling2-mini-i8-dspark-radiance) runs without speculation. */
+    if (!std::strcmp(rad_meta_gets(meta, "draft.model_type", ""), "inkling2_dspark"))
         fprintf(stderr, "radiance: inkling2: this container carries Inkling 2's DSpark drafter "
-                        "(draft.model_type inkling2_dspark), which is not served; convert the model "
-                        "with incoai's DFlash2 drafter (data/recipes/inkling2-mini-iq4r-v4.recipe, "
-                        "rad-convert --draft-model <Inkling-2-Mini-DFlash2 directory>)\n");
-        return RAD_E_UNSUPPORTED;
-    }
+                        "(draft.model_type inkling2_dspark), which is not served; serving the trunk "
+                        "without a drafter (local patch)\n");
 
     /* the split (see TENSOR PARALLELISM): geom_from divided the heads and the vocabulary; a KV head
      * is not replicated over ranks, so the world divides the KV heads */
