@@ -234,6 +234,13 @@ std::vector<Case> build_cases() {
             add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
                                 HI("householder", 3), HF("scale", 0.1767766952966369),
                                 HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt) });
+        /* The anchor form (state_form anchor), verify only: a committed state in column 0 and a
+         * window of three tokens' records in column 3's block (a head's block holds three of these
+         * head_k 32, head_v 16 records; the window is that many). */
+        add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                            HI("householder", 3), HF("scale", 0.1767766952966369),
+                            HF("l2_eps", 1e-6), HS("mode", "verify"), HS("state_form", "anchor"),
+                            HS("dtype", dt) });
         for (int chunk : { 64, 7 })
             add("gdp_chunk", { HI("M", 30), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
                                HI("householder", 3), HI("chunk", chunk),

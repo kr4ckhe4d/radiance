@@ -1788,6 +1788,128 @@ TEST(gdp_verify_candidates_restore_the_accepted_prefix) {
     CHECK_EQ(verify(0, 5, o5), RAD_E_SHAPE);
 }
 
+/* The anchor form (state_form "anchor", the core's two copies): column 0 names the committed state
+ * and column 3 the factor block, one record a token. Sequence 0 verifies four candidates and sweeps
+ * every accepted count; each next window must match the sequential outputs of its own tokens. */
+TEST(gdp_anchor_verify_replays_every_accepted_prefix) {
+    const GdpCase& c = kGdpFull;
+    GdpIn in(c, kGdpFullALog, kGdpFullDtBias);
+    const int64_t H = c.H, Dv = c.Dv, Dk = c.Dk, per = H * Dv * Dk, b0 = 0;
+    const int64_t qw = H * Dk, kw = H * c.n * Dk, vw = H * c.n * Dv;
+    auto rows = [&](const T& src, int64_t t0, int64_t n, int64_t w) {
+        T r(RAD_F32, {n, w});
+        r.t.data = (uint8_t*)src.t.data + t0 * w * 4;
+        return r;
+    };
+    T s0(RAD_F32, {H, Dv, Dk});
+    for (int64_t i = 0; i < per; ++i) s0.set(i, in.state.at(i));
+    T ref_o(RAD_F32, {6, H, Dv});
+    {
+        T st(RAD_F32, {1, H, Dv, Dk}), id(RAD_I32, {1, 1}), cu(RAD_I32, {2});
+        for (int64_t i = 0; i < per; ++i) st.set(i, s0.at(i));
+        cu.n({0, 6});
+        A x;
+        x.t(rows(in.q, b0, 6, qw)).t(rows(in.k, b0, 6, kw)).t(rows(in.v, b0, 6, vw))
+            .t(rows(in.a, b0, 6, H)).t(rows(in.b, b0, 6, H * c.n)).t(in.alog).t(in.dtb).t(st)
+            .t(id).t(cu).tnull().tnull().t(ref_o)
+            .i("M", 6).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", c.n)
+            .d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6).s("mode", "prefill")
+            .s("dtype", "f32");
+        REQUIRE_EQ(run("gdp_update", x), RAD_OK);
+    }
+    for (int64_t na = 1; na <= 4; ++na) {
+        /* Window one: tokens 0..3 from s0. Slot 1 is the anchor, slot 4 the factors (zero). */
+        T st(RAD_F32, {6, H, Dv, Dk}), id(RAD_I32, {1, 6}), cu(RAD_I32, {2}), acc(RAD_I32, {1});
+        for (int64_t i = 0; i < per; ++i) st.set(per + i, s0.at(i));
+        id.n({1, 1, 1, 4, 4, 4});
+        auto verify = [&](int64_t t0, int64_t m, int64_t accepted, T& out) {
+            cu.n({0, m});
+            acc.n({accepted});
+            A x;
+            x.t(rows(in.q, b0 + t0, m, qw)).t(rows(in.k, b0 + t0, m, kw))
+                .t(rows(in.v, b0 + t0, m, vw)).t(rows(in.a, b0 + t0, m, H))
+                .t(rows(in.b, b0 + t0, m, H * c.n)).t(in.alog).t(in.dtb).t(st).t(id).t(cu).t(acc)
+                .tnull().t(out)
+                .i("M", m).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", c.n)
+                .d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6).s("mode", "verify")
+                .s("state_form", "anchor").s("dtype", "f32");
+            return run("gdp_update", x);
+        };
+        T o1(RAD_F32, {4, H, Dv});
+        REQUIRE_EQ(verify(0, 4, 1, o1), RAD_OK);
+        for (int64_t i = 0; i < 4 * H * Dv; ++i) CHECK_EQ(o1.at(i), ref_o.at(i));
+        /* Window two: `na` of the four survived, so tokens na, na+1 resume from the state after na. */
+        T o2(RAD_F32, {2, H, Dv});
+        REQUIRE_EQ(verify(na, 2, na, o2), RAD_OK);
+        for (int64_t i = 0; i < 2 * H * Dv; ++i) CHECK_EQ(o2.at(i), ref_o.at(na * H * Dv + i));
+    }
+}
+
+/* Two sequences in one anchor window, ragged: sequence 0 verifies four candidates and accepts
+ * three, sequence 1 verifies two and accepts one. Each gets its own anchor and factor slots (1/4,
+ * 2/5). The full case supplies the tokens and the initial state (its one state, slot 0). */
+TEST(gdp_anchor_verify_is_ragged_across_sequences) {
+    const GdpCase& c = kGdpFull;
+    GdpIn in(c, kGdpFullALog, kGdpFullDtBias);
+    const int64_t H = c.H, Dv = c.Dv, Dk = c.Dk, per = H * Dv * Dk, b0 = 0;
+    const int64_t qw = H * Dk, kw = H * c.n * Dk, vw = H * c.n * Dv;
+    auto rows = [&](const T& src, int64_t t0, int64_t n, int64_t w) {
+        T r(RAD_F32, {n, w});
+        r.t.data = (uint8_t*)src.t.data + t0 * w * 4;
+        return r;
+    };
+    T s0(RAD_F32, {H, Dv, Dk});
+    for (int64_t i = 0; i < per; ++i) s0.set(i, in.state.at(i));
+    /* References: sequence 0 is tokens 0..5 from s0; sequence 1 is tokens 4..5 from s0. */
+    T ref0(RAD_F32, {6, H, Dv}), ref1(RAD_F32, {2, H, Dv});
+    auto prefill = [&](int64_t t0, int64_t m, T& out) {
+        T st(RAD_F32, {1, H, Dv, Dk}), id(RAD_I32, {1, 1}), cu(RAD_I32, {2});
+        for (int64_t i = 0; i < per; ++i) st.set(i, s0.at(i));
+        cu.n({0, m});
+        A x;
+        x.t(rows(in.q, b0 + t0, m, qw)).t(rows(in.k, b0 + t0, m, kw)).t(rows(in.v, b0 + t0, m, vw))
+            .t(rows(in.a, b0 + t0, m, H)).t(rows(in.b, b0 + t0, m, H * c.n)).t(in.alog).t(in.dtb)
+            .t(st).t(id).t(cu).tnull().tnull().t(out)
+            .i("M", m).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", c.n)
+            .d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6).s("mode", "prefill")
+            .s("dtype", "f32");
+        return run("gdp_update", x);
+    };
+    REQUIRE_EQ(prefill(0, 6, ref0), RAD_OK);
+    REQUIRE_EQ(prefill(4, 2, ref1), RAD_OK);
+    /* Slots 1 and 2 hold the committed states, 4 and 5 the zero factor blocks. */
+    T st(RAD_F32, {6, H, Dv, Dk}), id(RAD_I32, {2, 6}), cu(RAD_I32, {3}), acc(RAD_I32, {2});
+    for (int64_t i = 0; i < per; ++i) {
+        st.set(1 * per + i, s0.at(i));
+        st.set(2 * per + i, s0.at(i));
+    }
+    id.n({1, 1, 1, 4, 4, 4, 2, 2, 2, 5, 5, 5});
+    auto verify = [&](int64_t t0, int64_t m, std::vector<int64_t> cuv, std::vector<int64_t> accv,
+                      T& out) {
+        cu.n(cuv);
+        acc.n(accv);
+        A x;
+        x.t(rows(in.q, b0 + t0, m, qw)).t(rows(in.k, b0 + t0, m, kw))
+            .t(rows(in.v, b0 + t0, m, vw)).t(rows(in.a, b0 + t0, m, H))
+            .t(rows(in.b, b0 + t0, m, H * c.n)).t(in.alog).t(in.dtb).t(st).t(id).t(cu).t(acc)
+            .tnull().t(out)
+            .i("M", m).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", c.n)
+            .d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6).s("mode", "verify")
+            .s("state_form", "anchor").s("dtype", "f32");
+        return run("gdp_update", x);
+    };
+    T o1(RAD_F32, {6, H, Dv});
+    REQUIRE_EQ(verify(0, 6, { 0, 4, 6 }, { 1, 1 }, o1), RAD_OK);
+    for (int64_t i = 0; i < 4 * H * Dv; ++i) CHECK_EQ(o1.at(i), ref0.at(i));
+    for (int64_t i = 0; i < 2 * H * Dv; ++i) CHECK_EQ(o1.at(4 * H * Dv + i), ref1.at(i));
+    /* Window two: sequence 0 resumes at token 3 after three accepted, sequence 1 at token 5 after one.
+     * Both windows share the rows of the input at 3..5. */
+    T o2(RAD_F32, {3, H, Dv});
+    REQUIRE_EQ(verify(3, 3, { 0, 2, 3 }, { 3, 1 }, o2), RAD_OK);
+    for (int64_t i = 0; i < 2 * H * Dv; ++i) CHECK_EQ(o2.at(i), ref0.at(3 * H * Dv + i));
+    for (int64_t i = 0; i < H * Dv; ++i) CHECK_EQ(o2.at(2 * H * Dv + i), ref1.at(H * Dv + i));
+}
+
 /* The refusals: a Householder count past four, an f16 state, an unknown mode. */
 TEST(gdp_refuses_what_it_does_not_implement) {
     const GdpCase& c = kGdpSmall;

@@ -419,7 +419,9 @@ SHAPE_FN(ssd_update) {
 }
 
 /* The gated DeltaProduct (ref_gdp.cpp): drawn q/k/v/a/b, one sequence of M tokens; gdp_update's
- * verify keeps a candidate state a token, so its state_idx row is M wide. */
+ * verify keeps a candidate state a token, so its state_idx row is M wide. The anchor form (verify
+ * with state_form "anchor") names its anchor in columns 0..2 and its factor block in 3..5 of a
+ * six-column row, the core's two copies. */
 static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), H = G("heads"), K = G("head_k"), V = G("head_v"),
@@ -427,12 +429,16 @@ static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOp
     if (M < 1 || H < 1 || K < 1 || K > 128 || V < 1 || V > 128 || n < 1 || n > 4)
         return RAD_E_UNSUPPORTED;
     const char* mode = gs(p, n_p, "mode");
-    const int64_t history = update && mode && !std::strcmp(mode, "verify") ? M : 1;
+    const char* form = gs(p, n_p, "state_form");
+    const bool verify = update && mode && !std::strcmp(mode, "verify");
+    const bool anchor = verify && form && !std::strcmp(form, "anchor");
+    const int64_t history = verify ? M : 1;
+    const int64_t width = anchor ? 6 : history;
     Opd o;
     o.t(D, {M, H, K}); o.t(D, {M, H, n, K}); o.t(D, {M, H, n, V});
     o.t(D, {M, H}); o.t(D, {M, H, n});
     o.f32({H}); o.f32({H});
-    o.f32({history + 1, H, V, K}).idx_u({1, history}, history + 1)
+    o.f32({history + 1, H, V, K}).idx_u({1, width}, history + 1)
      .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     if (update) o.idx_c({1}, 1);
     o.idx_c({1}, 1);

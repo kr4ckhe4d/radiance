@@ -177,21 +177,105 @@ void zero_rows(const Gdp& g, int64_t h, int64_t b0, int64_t e0) {
         for (int64_t e = 0; e < g.V; ++e) stt(g.o.t, g.o.at(t, h * g.V + e), 0.0f);
 }
 
+/* The anchor form (state_form "anchor"): libref/ref_gdp.cpp's, the records in the factor block. */
+int64_t rec_len(const Gdp& g) { return 1 + g.n * (g.K + g.V + 1); }
+int64_t rec_tmax(const Gdp& g) { return g.V * g.K / rec_len(g); }
+
+int64_t rec_off(const Gdp& g, int64_t slot, int64_t h, int64_t p) {
+    return g.soff(slot, h) + (p / g.K) * g.state->stride[2] + (p % g.K) * g.state->stride[3];
+}
+float rec_get(const Gdp& g, int64_t slot, int64_t h, int64_t p) {
+    return ldt(g.state, rec_off(g, slot, h, p));
+}
+void rec_put(const Gdp& g, int64_t slot, int64_t h, int64_t p, float x) {
+    stt(g.state, rec_off(g, slot, h, p), x);
+}
+
+void anchor_head(const Gdp& g, int64_t s, int64_t h) {
+    const int64_t K = g.K, V = g.V, n = g.n, R = rec_len(g);
+    const int64_t b0 = g.begin(s), e0 = g.end(s);
+    const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
+    if (anc < 0 || fac < 0) {
+        zero_rows(g, h, b0, e0);
+        return;
+    }
+    float* S = scratch_f32((size_t)(V * K + 2 * K + 2 * V));
+    float *qn = S + V * K, *kn = qn + K, *vv = kn + K, *ov = vv + V;
+    const bool warm = g.warm(s);
+    g.load_state(anc, h, warm, S);
+    /* Replay the previous step's accepted records; a cold slot replays nothing. */
+    if (warm) {
+        for (int64_t i = 0; i < g.na(s); ++i) {
+            const int64_t base = i * R;
+            scal(S, sc_exp(rec_get(g, fac, h, base)), V * K);
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t kb = base + 1 + j * (K + V + 1);
+                for (int64_t d = 0; d < K; ++d) kn[d] = rec_get(g, fac, h, kb + d);
+                for (int64_t e = 0; e < V; ++e) vv[e] = rec_get(g, fac, h, kb + K + e);
+                const float bt = rec_get(g, fac, h, kb + K + V);
+                for (int64_t e = 0; e < V; ++e) {
+                    float* row = S + e * K;
+                    axpy(row, bt * (vv[e] - dotf(row, kn, K)), kn, K);
+                }
+            }
+        }
+    }
+    /* The committed state, before this step's first token: the replay is done, so the anchor may
+     * be overwritten. */
+    g.store_state(anc, h, S);
+    for (int64_t t = b0; t < e0; ++t) {
+        const int64_t base = (t - b0) * R;
+        const float decay = g.decay(t, h);
+        rec_put(g, fac, h, base, decay);
+        scal(S, sc_exp(decay), V * K);
+        for (int64_t j = 0; j < n; ++j) {
+            g.load_k(t, h, j, kn);
+            g.load_v(t, h, j, vv);
+            const float bt = g.beta(t, h, j);
+            const int64_t kb = base + 1 + j * (K + V + 1);
+            for (int64_t d = 0; d < K; ++d) rec_put(g, fac, h, kb + d, kn[d]);
+            for (int64_t e = 0; e < V; ++e) rec_put(g, fac, h, kb + K + e, vv[e]);
+            rec_put(g, fac, h, kb + K + V, bt);
+            for (int64_t e = 0; e < V; ++e) {
+                float* row = S + e * K;
+                axpy(row, bt * (vv[e] - dotf(row, kn, K)), kn, K);
+            }
+        }
+        g.load_q(t, h, qn);
+        for (int64_t e = 0; e < V; ++e) ov[e] = dotf(S + e * K, qn, K);
+        out_row(g.o.t, g.o.at(t, h * V), V, ov);
+    }
+}
+
 }  // namespace
 
 AVX_KERNEL(gdp_update) {
     const char* mode = p_str(a, "mode", "");
     const bool verify = !std::strcmp(mode, "verify");
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
+    const char* form = p_str(a, "state_form", "per_candidate");
+    const bool anchor = verify && !std::strcmp(form, "anchor");
+    if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     Gdp g;
     const int rc = gdp_parse(a, 10, verify, &g);
     if (rc != RAD_OK) return rc;
+    /* The anchor's committed and factor columns, and every window's records and replay fitting one
+     * factor block: checked before any write. */
+    if (anchor) {
+        if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < g.N; ++s)
+            if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+    }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
     AVX_PARALLEL_FOR_IF(g.N * H * V * K * n >= AVX_PAR_MIN)
     for (int64_t sh = 0; sh < g.N * H; ++sh) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
         if (b0 == e0) continue;
+        if (anchor) {
+            anchor_head(g, s, h);
+            continue;
+        }
         const int64_t read = g.slot(s, verify ? g.na(s) - 1 : 0);
         if (read < 0) {
             zero_rows(g, h, b0, e0);

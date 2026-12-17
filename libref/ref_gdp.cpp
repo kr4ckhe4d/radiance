@@ -214,21 +214,121 @@ void zero_rows(const Gdp& g, int64_t h, int64_t b0, int64_t e0) {
         for (int64_t e = 0; e < g.V; ++e) stt(g.o.t, g.o.at(t, h * g.V + e), 0.0f);
 }
 
+/* The anchor form (state_form "anchor"), one (sequence, head). Column 0 names the committed state,
+ * the state before this step's tokens; column 3 names the factor block, which holds one record a
+ * token: [g | for each step j: k^_j (K), v_j (V), beta_j]. A record is a token's whole update, so
+ * the next step replays the first num_accepted records onto the anchor, then runs its own tokens.
+ * A fresh slot's records are zero, and a zero record replays as the identity. */
+int64_t rec_len(const Gdp& g) { return 1 + g.n * (g.K + g.V + 1); }
+int64_t rec_tmax(const Gdp& g) { return g.V * g.K / rec_len(g); }
+
+float rec_get(const Gdp& g, int64_t slot, int64_t h, int64_t p) {
+    return ldt(g.state, g.soff(slot, h, p / g.K, p % g.K));
+}
+void rec_put(const Gdp& g, int64_t slot, int64_t h, int64_t p, float x) {
+    stt(g.state, g.soff(slot, h, p / g.K, p % g.K), x);
+}
+
+void anchor_head(const Gdp& g, int64_t s, int64_t h) {
+    const int64_t K = g.K, V = g.V, n = g.n, R = rec_len(g);
+    const int64_t b0 = g.begin(s), e0 = g.end(s);
+    const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
+    if (anc < 0 || fac < 0) {
+        zero_rows(g, h, b0, e0);
+        return;
+    }
+    float* S = ws_get((size_t)(V * K + 2 * K + V));
+    float *qn = S + V * K, *kn = qn + K, *vv = kn + K;
+    const bool warm = g.warm(s);
+    for (int64_t e = 0; e < V; ++e)
+        for (int64_t d = 0; d < K; ++d)
+            S[e * K + d] = warm ? ldt(g.state, g.soff(anc, h, e, d)) : 0.0f;
+    /* Replay the previous step's accepted records. A cold slot starts from zero and replays nothing. */
+    if (warm) {
+        for (int64_t i = 0; i < g.na(s); ++i) {
+            const int64_t base = i * R;
+            const float alpha = ref_exp(rec_get(g, fac, h, base));
+            for (int64_t k = 0; k < V * K; ++k) S[k] *= alpha;
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t kb = base + 1 + j * (K + V + 1);
+                for (int64_t d = 0; d < K; ++d) kn[d] = rec_get(g, fac, h, kb + d);
+                for (int64_t e = 0; e < V; ++e) vv[e] = rec_get(g, fac, h, kb + K + e);
+                const float bt = rec_get(g, fac, h, kb + K + V);
+                for (int64_t e = 0; e < V; ++e) {
+                    float* row = S + e * K;
+                    float pred = 0;
+                    for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
+                    const float u = bt * (vv[e] - pred);
+                    for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+                }
+            }
+        }
+    }
+    /* The committed state is the state before this step's first token; the replay is done, so the
+     * anchor can be overwritten. */
+    for (int64_t e = 0; e < V; ++e)
+        for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(anc, h, e, d), S[e * K + d]);
+    for (int64_t t = b0; t < e0; ++t) {
+        const int64_t base = (t - b0) * R;
+        const float decay = g.decay(t, h);
+        const float alpha = ref_exp(decay);
+        rec_put(g, fac, h, base, decay);
+        for (int64_t i = 0; i < V * K; ++i) S[i] *= alpha;
+        for (int64_t j = 0; j < n; ++j) {
+            g.load_k(t, h, j, kn);
+            g.load_v(t, h, j, vv);
+            const float bt = g.beta(t, h, j);
+            const int64_t kb = base + 1 + j * (K + V + 1);
+            for (int64_t d = 0; d < K; ++d) rec_put(g, fac, h, kb + d, kn[d]);
+            for (int64_t e = 0; e < V; ++e) rec_put(g, fac, h, kb + K + e, vv[e]);
+            rec_put(g, fac, h, kb + K + V, bt);
+            for (int64_t e = 0; e < V; ++e) {
+                float* row = S + e * K;
+                float pred = 0;
+                for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
+                const float u = bt * (vv[e] - pred);
+                for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+            }
+        }
+        g.load_q(t, h, qn);
+        for (int64_t e = 0; e < V; ++e) {
+            const float* row = S + e * K;
+            float acc = 0;
+            for (int64_t d = 0; d < K; ++d) acc += row[d] * qn[d];
+            stt(g.o.t, g.o.at(t, h * V + e), acc);
+        }
+    }
+}
+
 }  // namespace
 
 int ref_gdp_update(const RadArgs* a, RadStream) {
     const char* mode = p_str(a, "mode", "");
     const bool verify = !std::strcmp(mode, "verify");
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
+    const char* form = p_str(a, "state_form", "per_candidate");
+    const bool anchor = verify && !std::strcmp(form, "anchor");
+    if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     Gdp g;
     const int rc = gdp_parse(a, 10, verify, &g);
     if (rc != RAD_OK) return rc;
+    /* The anchor needs the committed column and the factor column, and every window's records
+     * and replay must fit in one factor block. Checked before any write. */
+    if (anchor) {
+        if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < g.N; ++s)
+            if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+    }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
 #pragma omp parallel for schedule(static)
     for (int64_t sh = 0; sh < g.N * H; ++sh) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
         if (b0 == e0) continue;
+        if (anchor) {
+            anchor_head(g, s, h);
+            continue;
+        }
         const int64_t read = g.slot(s, verify ? g.na(s) - 1 : 0);
         if (read < 0) {
             zero_rows(g, h, b0, e0);

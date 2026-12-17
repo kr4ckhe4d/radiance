@@ -314,8 +314,8 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);
             if (spec) {
-                /* The trunk as a 4-row prefill chunk a sequence: a verify window is refused
-                 * (mistrallarge5_refuses_a_speculative_verify). */
+                /* The trunk as a 4-row prefill chunk a sequence; the verify window is in
+                 * mistrallarge5_speculates_at_mtp_depth_three_lint_clean. */
                 auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
                 auto his = history_pass(b, *ver);
                 auto r2 = round_pass(b, 2, 2);
@@ -473,16 +473,21 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
-    /* The metadata states the head, but speculation is not served (rad_block_gdp.h): no depth,
-     * so num-speculative-tokens `auto` resolves to 0. */
-    CHECK_EQ(pr.draft_depth, 0);
+    /* The head is in the container (mtp.n_layers 1): its depth, 3, so `auto` resolves to it. */
+    CHECK_EQ(pr.draft_depth, 3);
     CHECK_EQ(pr.draft_depth_fixed, 0);
+    /* Without the head, `auto` resolves to 0. */
+    f.kv.set("mtp.n_layers", "0");
+    RadArchProbe none{};
+    REQUIRE_EQ(mistrallarge5::probe(f.meta(), &none), RAD_OK);
+    CHECK_EQ(none.draft_depth, 0);
+    CHECK_EQ(none.draft_depth_fixed, 0);
 }
 
 /* The MTP head at one, two and four ranks: a serial drafter of depth 3 around one more SDSA and
  * shortcut MoE at layer 9 (the cut's n_sub), its tensors under mtp_* and mtp_layers.0, its names
- * under the `mtp` scope; a trunk step of three sequences of 4 rows (a prefill chunk: the verify
- * form is refused), the history pass over it and rounds 2 and 3 are lint-clean. */
+ * under the `mtp` scope; a trunk step of three sequences of 4 rows (a prefill chunk), the history
+ * pass over it and rounds 2 and 3 are lint-clean. */
 TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
     Chonk f;
     for (int world : { 1, 2, 4 })
@@ -599,32 +604,41 @@ TEST(mistrallarge5_refuses_speculation_without_the_head_the_container_lacks) {
              (int)RAD_E_UNSUPPORTED);
 }
 
-/* --spec-ngram: only ever a serve, and the GDP verify cannot roll back yet: refused. */
-TEST(mistrallarge5_refuses_prompt_lookup) {
+/* --spec-ngram (no MTP head): speculation is declared, the GDP trunk's verify runs in the anchor
+ * form, and a verify window of 1 + 3 rows a sequence is lint-clean. */
+TEST(mistrallarge5_declares_prompt_lookup_speculation) {
     Chonk f;
     RadBuilder b;
     native_encs(b);
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_spec = 3;
     ctx.draft_head_off = 1;
-    CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
-             (int)RAD_E_UNSUPPORTED);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    CHECK(!mistrallarge5::models[0]->have_mtp);
+    int anchor = 0;
+    for (const RecOp& o : b.ops)
+        if (o.op == "gdp_update")
+            for (const RecParam& p : o.p) anchor += p.key == "state_form" && p.sval == "anchor";
+    CHECK(anchor > 0);
+    auto ver = kit(b, std::vector<int>(3, 4), {});
+    auto v = run_passes(b, mistrallarge5::step, { ver.get() }, 0, 1);
+    CHECK_PASSES(b, v);
 }
 
-/* A declare at max_spec > 0 succeeds (rad-convert writes the head there), and the first verify
- * window -- a decode sequence of 1 + drafts rows -- is refused at the GDP layer, while a decode
- * step of one row a sequence still runs. */
-TEST(mistrallarge5_refuses_a_speculative_verify) {
+/* The MTP head at depth 3: the verify window of 1 + 3 rows a sequence, three sequences, and a decode
+ * step of one row a sequence, are all lint-clean. */
+TEST(mistrallarge5_speculates_at_mtp_depth_three_lint_clean) {
     Chonk f;
     RadBuilder b;
     native_encs(b);
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_spec = 3;
     REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    CHECK(mistrallarge5::models[0]->have_mtp);
+    CHECK_EQ(b.drafter.depth, 3);
     auto ver = kit(b, std::vector<int>(3, 4), {});
     auto v = run_passes(b, mistrallarge5::step, { ver.get() }, 0, 1);
-    REQUIRE(v.size() == 1);
-    CHECK(v[0]->step_fail.find("speculative verify is not served") != std::string::npos);
+    CHECK_PASSES(b, v);
     auto one = kit(b, std::vector<int>(3, 1), {});
     auto w = run_passes(b, mistrallarge5::step, { one.get() }, 0, 1);
     CHECK_PASSES(b, w);

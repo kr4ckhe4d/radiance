@@ -53,21 +53,19 @@
  * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
  *
- * Speculative decoding is NOT served. gdp_update's verify keeps one complete candidate state a
- * window row (per_candidate: row t writes state_idx column t, the next step reads column
- * num_accepted - 1), which needs 1 + max_spec distinct slots a sequence. Under n_spec > 0 the core
- * gives a RAD_KV_LINEAR group two (the committed state and the anchor form's replay records,
- * core/mem/kv.cpp KVGroupPlan::state_copies) and a state_idx row of six columns, 0-2 naming the
- * first slot and 3-5 the second, so candidates overwrite each other and a rejection resumes from
- * the wrong state. Measured on the host (libref, the native container cut to its first 1 / 3 / 4
- * blocks, --spec-ngram 3 with --debug-draft-oracle): greedy text leaves the plain run's at token
- * 3 / 16 / 16, 1 / 8 / 8 of ~170 oracle drafts accepted. Serving it needs an anchor-form
- * gdp_update (one committed state and per-token replay records, as kda_update's `anchor`).
+ * Speculative decoding. Under max_spec > 0 gdp_update runs in the `anchor` state form (ref_gdp.cpp
+ * anchor_head): the core gives a LINEAR group two copies and a six-column state_idx row, so the
+ * per-candidate form (one state a column, column t for candidate t) would alias candidates 0..2 onto
+ * the committed copy. The anchor keeps the committed state in column 0 (the state before this step's
+ * tokens) and one record a token in column 3's copy: the token's decay, and each Householder step's
+ * normalised key, value and beta. The next step replays its first num_accepted records onto the
+ * anchor, so a rejection resumes from the accepted prefix. A fresh slot's records are zero, which
+ * replays as the identity, so prefill needs nothing written. Per-candidate (max_spec 0) is one row a
+ * sequence and one column, the form the core gives an unspeculated group.
  *
  * A declare at max_spec > 0 still succeeds, so rad-convert's default (--max-spec 4) writes the MTP
- * head and the head's graph is lint-stepped; step() refuses any decode sequence with more than one
- * row (a verify window), and the plugin refuses what it can tell is a speculative serve
- * (mistrallarge5.cpp declare()).
+ * head and the head's graph is lint-stepped. The plugin refuses only what it can tell is a serve
+ * without a head (mistrallarge5.cpp declare()).
  *
  * Tensor parallelism: whole heads a rank (24 = 12 x 2 = 6 x 4); uneven splits are refused.
  */
@@ -251,7 +249,9 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                         RAD_INT("head_k", cfg.head_k),
                                         RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
                                         RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16")),
+                                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("state_form",
+                                                g.max_spec > 0 ? "anchor" : "per_candidate")),
                              RAD_WEIGHTS(w_a_log, w_dt_bias)),
                    { w.qkv, w.ab }, { w.core });
     op_chunk = rw(b, RAD_OP(b, "gdp_chunk",
@@ -314,12 +314,6 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
-    if (DT > D) {   /* a decode sequence with drafts to verify: not served (see the header) */
-        rad_step_fail(c, "mistrallarge5 GDP: speculative verify is not served (gdp_update keeps a "
-                         "state a candidate, and the core gives a recurrent group two a sequence); "
-                         "serve with num-speculative-tokens: 0");
-        return;
-    }
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;

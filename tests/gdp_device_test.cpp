@@ -103,6 +103,7 @@ struct Case {
     bool edges = true;          /* zero keys, softplus past 20, saturated betas */
     int chunk_param = 64;
     bool perf = false;          /* a timing row, not a correctness one */
+    bool anchor = false;        /* state_form anchor: columns 0..2 the anchor, 3..5 the records */
 };
 
 struct Data {
@@ -155,10 +156,22 @@ Data make(const Case& c) {
     d.idx.resize((size_t)d.N * c.width);
     for (int s = 0; s < d.N; ++s)
         for (int j = 0; j < c.width; ++j) d.idx[(size_t)s * c.width + j] = perm[(size_t)s * c.width + j];
+    /* The anchor's row names one anchor slot in columns 0..2 and one factor slot in 3..5 (the core's
+     * two copies, KVManager::state_index_row). */
+    if (c.anchor)
+        for (int s = 0; s < d.N; ++s)
+            for (int j = 0; j < c.width; ++j)
+                d.idx[(size_t)s * c.width + j] = perm[(size_t)s * c.width + (j < 3 ? 0 : 3)];
     if (c.dead >= 0)
         for (int j = 0; j < c.width; ++j) d.idx[(size_t)c.dead * c.width + j] = -1;
     d.state.resize((size_t)d.slots * H * V * K);
     for (auto& x : d.state) x = 0.3f * nrm();
+    /* A factor block starts zero, as the core clears a granted slot: a zero record replays as the
+     * identity. */
+    if (c.anchor)
+        for (int s = 0; s < d.N; ++s)
+            std::fill(d.state.begin() + (size_t)perm[(size_t)s * c.width + 3] * H * V * K,
+                      d.state.begin() + (size_t)(perm[(size_t)s * c.width + 3] + 1) * H * V * K, 0.f);
     d.acc = c.accepted.empty() ? std::vector<int32_t>(d.N, 1) : c.accepted;
     d.init = c.init.empty() ? std::vector<int32_t>(d.N, 1) : c.init;
     d.o.assign((size_t)d.T * H * V, bf(7.f));
@@ -191,6 +204,7 @@ int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream str
     if (c.chunk) P.i("chunk", c.chunk_param);
     P.f("scale", 1.0 / std::sqrt((double)K)); P.f("l2_eps", 1e-6);
     if (!c.chunk) P.s("mode", "verify");
+    if (c.anchor) P.s("state_form", "anchor");
     P.s("dtype", "bf16");
     RadArgs a{};
     a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size();
@@ -328,6 +342,53 @@ void check_chunk_vs_update(const Case& c, const KernelPlugin& r4d) {
     const bool ok = r1 == RAD_OK && r2 == RAD_OK && eo < kOutTol && es < kStateTol;
     std::printf("  %-70s o rel_l2 %.2e  state rel_l2 %.2e  %s\n",
                 (std::string(c.name) + ": chunk [split] vs update prefill").c_str(), eo, es, ok ? "PASS" : "FAIL");
+    if (!ok) ++g_fail;
+}
+
+/* The anchor form across two steps: step one verifies a window of four candidates a sequence and
+ * accepts c1.accepted; step two verifies two tokens a sequence and replays step one's records. libref
+ * runs both steps from the same initial state; the device runs step two from its own step-one state.
+ * Step two's outputs and the whole state must agree. */
+void check_anchor_two_steps(const Case& c1, const KernelPlugin& r4d, const KernelPlugin& ref) {
+    const RadKernelInfo* rk = ref.row("ref_gdp_update");
+    const RadKernelInfo* dk = r4d.row("gdp_update_k128_bf16");
+    if (!rk || !dk) { std::printf("  missing rows\n"); ++g_fail; return; }
+    const Data d1 = make(c1);
+    std::vector<uint16_t> ro1 = d1.o;
+    std::vector<float> rs1 = d1.state;
+    Bufs hb1{ d1.qkv.data(), d1.ab.data(), d1.alog.data(), d1.dtb.data(), d1.idx.data(), d1.cu.data(),
+              d1.acc.data(), d1.init.data(), rs1.data(), ro1.data() };
+    const int rc1 = launch_gdp(c1, d1, hb1, rk->launch);
+    DevData dd1(d1);
+    const int dc1 = launch_gdp(c1, d1, dd1.bufs(), dk->launch);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    /* Step two: two tokens a sequence, each sequence's accepted count from step one's window. */
+    Case c2 = c1;
+    c2.len.assign(c1.len.size(), 2);
+    c2.accepted.assign(c1.len.size(), 1);
+    for (size_t s = 0; s < c2.accepted.size(); ++s) c2.accepted[s] = 1 + (int)(s % 4);
+    Data d2 = make(c2);
+    d2.idx = d1.idx;
+    d2.alog = d1.alog;
+    d2.dtb = d1.dtb;
+    d2.acc = c2.accepted;
+    std::vector<uint16_t> ro2 = d2.o;
+    std::vector<float> rs2 = rs1;
+    Bufs hb2{ d2.qkv.data(), d2.ab.data(), d2.alog.data(), d2.dtb.data(), d2.idx.data(), d2.cu.data(),
+              d2.acc.data(), d2.init.data(), rs2.data(), ro2.data() };
+    const int rc2 = launch_gdp(c2, d2, hb2, rk->launch);
+    Data d2d = d2;
+    d2d.state = dd1.state.get();
+    DevData dd2(d2d);
+    const int dc2 = launch_gdp(c2, d2d, dd2.bufs(), dk->launch);
+    hipcheck(hipDeviceSynchronize(), "sync");
+    double onorm = 0, sma = 0;
+    const double eo = rel_l2_bf(ro2, dd2.o.get(), &onorm);
+    const double es = rel_l2_f(rs2, dd2.state.get(), &sma);
+    const bool ok = rc1 == RAD_OK && dc1 == RAD_OK && rc2 == RAD_OK && dc2 == RAD_OK &&
+                    eo < kOutTol && es < kStateTol && onorm > 0 && std::isfinite(sma);
+    std::printf("  %-70s o rel_l2 %.2e  state rel_l2 %.2e  %s\n",
+                (std::string(c1.name) + ": step two").c_str(), eo, es, ok ? "PASS" : "FAIL");
     if (!ok) ++g_fail;
 }
 
@@ -565,12 +626,20 @@ int main(int argc, char** argv) {
     { Case c{ "update: verify 4 candidates, num_accepted 1..4, 12 heads", false, { 4, 3, 4, 2 } };
       c.H = 12; c.width = 4; c.accepted = { 1, 2, 4, 3 }; cases.push_back(c); }
     { Case c{ "update: 40 heads (Flash), decode 8 sequences", false, std::vector<int>(8, 1) }; c.H = 40; cases.push_back(c); }
+    /* the anchor form (state_form anchor): one window, then cold, dead and ragged windows */
+    { Case c{ "anchor: verify 4 candidates, num_accepted 1..4, 12 heads", false, { 4, 4, 4, 4 } };
+      c.H = 12; c.width = 6; c.anchor = true; c.accepted = { 1, 2, 3, 4 }; cases.push_back(c); }
+    { Case c{ "anchor: cold, dead and ragged windows of 4, 3, 2, 4, 1 tokens, 24 heads", false, { 4, 3, 2, 4, 1 } };
+      c.width = 6; c.anchor = true; c.accepted = { 4, 1, 2, 3, 1 }; c.init = { 1, 0, 1, 1, 1 }; c.dead = 3;
+      cases.push_back(c); }
     { Case c{ "update: householder 1, head_v 128, 2 heads", false, { 1, 1 } }; c.H = 2; c.V = 128; c.n = 1; cases.push_back(c); }
     for (const Case& c : cases) check_case(c, r4d, ref, false);
     /* gdp_update's prefill mode: a sequential run of tokens, column 0 read and written once. */
     { Case c{ "update: prefill mode, 2 sequences of 37 and 90 tokens", false, { 37, 90 } };
       check_case(c, r4d, ref, true); }
     { Case c{ "chunk vs update, 24 heads, 700 tokens", false, { 700 } }; check_chunk_vs_update(c, r4d); }
+    { Case c{ "anchor: two steps, windows of 4 then 2, 12 heads", false, { 4, 4, 4, 4 } };
+      c.H = 12; c.width = 6; c.anchor = true; c.accepted = { 1, 2, 3, 4 }; check_anchor_two_steps(c, r4d, ref); }
 
     std::printf("\nthe rest of the mixer (libgeneric rows the selector reaches on gfx1201) against libref:\n");
     check_mixer_ops(r4d, ref, 24);

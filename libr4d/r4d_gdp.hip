@@ -59,6 +59,7 @@ struct GdpArgs {
   const int *cu, *acc, *init;
   unsigned short* o;
   int H, V, n, verify;
+  int anchor;                        // state_form anchor: column 0 the anchor, column 3 the records
   float scale, eps;
   int N;                             // sequences (gdp_chunk's prep kernel walks cu)
 };
@@ -117,18 +118,23 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
   const int na = g.acc ? g.acc[s] : 1;
-  const int rcol = g.verify ? na - 1 : 0;
+  /* The anchor form reads its committed state at column 0 whatever the window; its records go to
+   * column 3's block (r4d_gdp_replay_kernel reads the previous step's). */
+  const int rcol = g.verify && !g.anchor ? na - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
   const long read = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
+  const long fac = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : -1;
   unsigned short* orow = g.o + (long)h * g.V + e;
-  if (read < 0) {
+  if (read < 0 || (g.anchor && fac < 0)) {
     if (part == 0)
       for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
     return;
   }
-  if (read >= g.slots) return;
+  if (read >= g.slots || fac >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n;
+  /* A record a token: [g | per step: k^ (GKD), v (V), beta] over the head's V * GKD floats. */
+  const int R = 1 + n * (GKD + g.V + 1);
   float S[32];
   const float alog = g.alog[h], dtb = g.dtb[h];
   for (int t = b0; t < e0; ++t) {
@@ -175,7 +181,8 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
     }
     __syncthreads();
     // ---- decay once, then the steps in order
-    const float alpha = expf(-expf(alog) * softplus20(ax + dtb));
+    const float gdec = -expf(alog) * softplus20(ax + dtb);
+    const float alpha = expf(gdec);
 #pragma unroll
     for (int d = 0; d < 32; ++d) S[d] *= alpha;
     for (int j = 0; j < n; ++j) {
@@ -227,9 +234,24 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
       o += __shfl_xor(o, 2, 32);
       if (part == 0) orow[(long)t * g.op] = bf_rne(o);
     }
+    // ---- anchor: this token's record, the replay's input on the next step (block-disjoint: the
+    // shared fields from slice 0, each row's v from its own slice)
+    if (g.anchor) {
+      if ((long)(t - b0 + 1) * R <= (long)g.V * GKD) {
+        float* rb = g.state + fac * g.ss0 + (long)h * g.ss1 + (long)(t - b0) * R;
+        if (sl == 0 && tid == 0) rb[0] = gdec;
+        for (int j = 0; j < n; ++j) {
+          float* kb = rb + 1 + j * (GKD + g.V + 1);
+          if (sl == 0)
+            for (int d = tid; d < GKD; d += UTHR) kb[d] = kn[j][d];
+          if (sl == 0 && tid == 0) kb[GKD + g.V] = sigmoidf_(bl[j]);
+          if (part == 0) kb[GKD + e] = vv[j];
+        }
+      }
+    }
     // ---- verify: every candidate's state to its own column; prefill: the last token's to col 0
     const int wcol = g.verify ? t - b0 : 0;
-    if ((g.verify || t + 1 == e0) && wcol < g.iw) {
+    if (!g.anchor && (g.verify || t + 1 == e0) && wcol < g.iw) {
       const long wr = g.sidx[(long)s * g.is0 + (long)wcol * g.is1];
       if (wr >= 0 && wr < g.slots) {
         float* sp = g.state + wr * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
@@ -241,6 +263,81 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
     }
     __syncthreads();                 // the next token's keys overwrite kn
   }
+}
+
+// =============================================================================== gdp_update, anchor
+//
+// The anchor form's replay (libref's anchor_head), one workgroup a (32-row slice, head, sequence) as
+// the update kernel. The committed state is the anchor (state_idx column 0): replayed onto it are the
+// previous step's first num_accepted records, each a token's whole update, and the result is written
+// back to the anchor, so the token kernel starts from the state before this step's tokens. A cold
+// slot starts from zero and replays nothing; its factor block is zero, so the write is zero too.
+//
+// Two launches, not one: a slice's replay reads every record of the block, and the token kernel
+// writes this step's records into it, which another slice of the same launch could still be reading.
+__global__ __launch_bounds__(UTHR) void r4d_gdp_replay_kernel(GdpArgs g) {
+  __shared__ float kn[GMAXN][GKD];              // one replayed step's key, staged for the slice
+  const int sl = blockIdx.x, h = blockIdx.y, s = blockIdx.z, tid = threadIdx.x;
+  const int part = tid & (UROWL - 1), e = sl * GVS + (tid >> 2);
+  const int b0 = g.cu[s], e0 = g.cu[s + 1];
+  if (e0 <= b0) return;
+  const long anc = g.sidx[(long)s * g.is0], fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
+  if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+  const bool warm = !g.init || g.init[s] != 0;
+  const int n = g.n, R = 1 + n * (GKD + g.V + 1);
+  const int na = g.acc ? g.acc[s] : 1;
+  float* arow = g.state + anc * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
+  float S[32];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    const float4 x = warm ? *(const float4*)(arow + 4 * (part + 4 * m)) : make_float4(0.f, 0.f, 0.f, 0.f);
+    S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
+  }
+  if (warm) {
+    const float* fb = g.state + fac * g.ss0 + (long)h * g.ss1;
+    for (int i = 0; i < na; ++i) {
+      const float* rb = fb + (long)i * R;
+      const float alpha = expf(rb[0]);
+#pragma unroll
+      for (int d = 0; d < 32; ++d) S[d] *= alpha;
+      for (int j = 0; j < n; ++j) {
+        const float* kb = rb + 1 + j * (GKD + g.V + 1);
+        kn[j][tid] = kb[tid];                   // UTHR == GKD: one key element a thread
+        __syncthreads();
+        const float vj = kb[GKD + e], bt = kb[GKD + g.V];
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = *(const float4*)&kn[j][4 * (part + 4 * m)];
+        float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+        for (int m = 0; m < 8; m += 2) {
+          p0 = __builtin_fmaf(S[4 * m], kk[m].x, p0);
+          p0 = __builtin_fmaf(S[4 * m + 1], kk[m].y, p0);
+          p0 = __builtin_fmaf(S[4 * m + 2], kk[m].z, p0);
+          p0 = __builtin_fmaf(S[4 * m + 3], kk[m].w, p0);
+          p1 = __builtin_fmaf(S[4 * m + 4], kk[m + 1].x, p1);
+          p1 = __builtin_fmaf(S[4 * m + 5], kk[m + 1].y, p1);
+          p1 = __builtin_fmaf(S[4 * m + 6], kk[m + 1].z, p1);
+          p1 = __builtin_fmaf(S[4 * m + 7], kk[m + 1].w, p1);
+        }
+        float pred = p0 + p1;
+        pred += __shfl_xor(pred, 1, 32);
+        pred += __shfl_xor(pred, 2, 32);
+        const float u = bt * (vj - pred);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+          S[4 * m]     = __builtin_fmaf(u, kk[m].x, S[4 * m]);
+          S[4 * m + 1] = __builtin_fmaf(u, kk[m].y, S[4 * m + 1]);
+          S[4 * m + 2] = __builtin_fmaf(u, kk[m].z, S[4 * m + 2]);
+          S[4 * m + 3] = __builtin_fmaf(u, kk[m].w, S[4 * m + 3]);
+        }
+        __syncthreads();                        // the next key overwrites kn
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 8; ++m)
+    *(float4*)(arow + 4 * (part + 4 * m)) = make_float4(S[4 * m], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
 }
 
 // =============================================================================== gdp_chunk
@@ -1462,6 +1559,11 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
     if (!mode) return R4D_NO(RAD_E_INVAL);
     if (!std::strcmp(mode, "verify")) g.verify = 1;
     else if (std::strcmp(mode, "prefill")) return R4D_NO(RAD_E_INVAL);
+    /* state_form: per_candidate (absent) or anchor, verify only (libref ref_gdp.cpp). */
+    const char* form = r4d_gets(a, "state_form");
+    if (form && std::strcmp(form, "anchor") && std::strcmp(form, "per_candidate"))
+      return R4D_NO(RAD_E_INVAL);
+    g.anchor = g.verify && form && !std::strcmp(form, "anchor");
   }
   g.scale = (float)r4d_getf(a, "scale", 1.0);
   g.eps = (float)r4d_getf(a, "l2_eps", 1e-6);
@@ -1533,8 +1635,13 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
     } else {
       hipLaunchKernelGGL(r4d_gdp_chunk_kernel, grid, dim3(256), 0, (hipStream_t)s, g);
     }
-  } else
+  } else {
+    /* The anchor's records hold a token's update in a head's block: at least one window of the
+     * core's widest (six columns, one factor column among them) must fit. */
+    if (g.anchor && (g.iw < 4 || 6 * (1 + n * (GKD + V + 1)) > V * GKD)) return R4D_NO(RAD_E_SHAPE);
+    if (g.anchor) hipLaunchKernelGGL(r4d_gdp_replay_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
     hipLaunchKernelGGL(r4d_gdp_update_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+  }
   return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
