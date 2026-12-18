@@ -797,6 +797,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)
         out->draft_depth = rad_meta_geti(meta, "mtp.depth", 3);
+    /* Chained launches (RadArchProbe::chain_pays): the IQ8R decode's narrow GEMM, its activation
+     * quantisers and fused norms have chained forms in libr4d. On 2 R9700 TP2 the greedy decode
+     * went 74.2 -> 80.4 tok/s with no drafter and 110.4 -> 116.1 with the MTP head (greedy text
+     * identical), so they are on with or without one. */
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
             return RAD_E_UNSUPPORTED;
