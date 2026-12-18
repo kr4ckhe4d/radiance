@@ -1511,9 +1511,12 @@ static int select_split_launch(const RadArgs* a, RadStream s, const float* score
  * kernel. */
 constexpr long kSpMaxChunks = (1l << 20) / kSpChunk;
 extern "C" int64_t r4d_rad_dsa_token_select_nemo_scratch(const RadArgs* a) {
+    /* The builder asks at the op's M band top (score_rows: 64 only at a 1M context, 256 at 262144),
+     * so size for the decode rows the split takes, at most 64; a taller batch finds the scratch
+     * short at launch and takes the batched kernel. */
     const long M = (long)r4d_geti_or(a, "M", 0);
-    if (M < 1 || M > 64) return 0;
-    return (int64_t)M * sp_stride(kSpMaxChunks) * 4;
+    if (M < 1) return 0;
+    return (int64_t)std::min(M, 64l) * sp_stride(kSpMaxChunks) * 4;
 }
 
 static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
