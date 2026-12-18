@@ -130,6 +130,24 @@ if(TARGET libr3d)
   add_test(NAME r3d_sample_topk_ab COMMAND r3d_sample_topk_ab $<TARGET_FILE:libgeneric>)
   set_tests_properties(r3d_sample_topk_ab PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
 endif()
+
+# NemoChonk indexer microbenchmark (tests/dsa_indexer_bench.cpp): dsa_token_score and
+# dsa_token_select timed at N keys by M rows, slot-checksummed, and checked against libref when
+# BENCH_REF names a libref.so. Not a correctness gate; the gpu label keeps it out of the default run.
+if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
+  add_executable(dsa_indexer_bench dsa_indexer_bench.cpp)
+  target_include_directories(dsa_indexer_bench PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
+                                             ${CMAKE_BINARY_DIR}/rad_include)
+  find_path(RAD_HIP_INCLUDE hip/hip_runtime.h HINTS /opt/rocm/include ENV ROCM_PATH)
+  target_include_directories(dsa_indexer_bench SYSTEM PRIVATE ${RAD_HIP_INCLUDE})
+  target_compile_definitions(dsa_indexer_bench PRIVATE RAD_HAVE_HIP=1 __HIP_PLATFORM_AMD__=1)
+  target_link_libraries(dsa_indexer_bench PRIVATE ${RAD_TEST_CORE} ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(dsa_indexer_bench libr4d libref)
+  add_test(NAME dsa_indexer_bench COMMAND dsa_indexer_bench ${RAD_PLUGIN_OUT}/kernels/libr4d.so
+                                  2048,131072 1,24 new)
+  set_tests_properties(dsa_indexer_bench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
+                       ENVIRONMENT "BENCH_REF=${RAD_PLUGIN_OUT}/kernels/libref.so")
+endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)

@@ -1630,6 +1630,15 @@ static const RadConstraint cDsaTokenSelect[] = { C_GE("M", 1),
                                                  C_GE("block_size", 1),
                                                  C_GE("seqs", 1) };
 /* NemoChonk's sparse attention (r4d_attn_mqa_sparse_h256.hip, r4d_quant_pow2_e4m3.hip). */
+/* NemoChonk's indexer (rad_block_sdsa.h): 4 heads, and top 2048 at window 0. ERNIE keeps the
+ * generic rows above. */
+static const RadConstraint cDsaTokenScoreH4[] = { C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 128),
+                                                  C_EQ("heads", 4), C_GE("window", 0),
+                                                  C_GE("block_size", 1), C_GE("seqs", 1),
+                                                  C_IN("dtype", "fp8_e4m3") };
+static const RadConstraint cDsaTokenSelectNemo[] = { C_GE("M", 1), C_LE("M", 65535),
+                                                     C_EQ("topk", 2048), C_EQ("window", 0),
+                                                     C_GE("block_size", 1), C_GE("seqs", 1) };
 static const RadConstraint cMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
                                                 C_LE("heads", 64), C_EQ("head_dim", 256),
                                                 C_GE("block_size", 1), C_IN("dtype", "bf16"),
@@ -3099,6 +3108,16 @@ ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
     "topk>=1, window>=0, block_size>=1; causal remote union window",
     "f32 scores, i32 tables & positions, i32 slots & length",
     R4D_PRIO_ONLY, cDsaTokenSelect, r4d_rad_dsa_token_select, nullptr, nullptr, nullptr, r4d_shape_dsa_token_select),
+ROW_DEV_NOTUNE("dsa_token_score_fp8_h4", "dsa_token_score", "attn",
+    "weighted FP8 token indexer scoring at 4 heads: four query rows x four heads per WMMA tile, key tiles shared by the tiles of a block",
+    "heads 4, n=128; causal remote range before window",
+    "fp8_e4m3 q & paged u8 cache, f32 scales & gates, f32 score",
+    R4D_PRIO_ONLY + 1, cDsaTokenScoreH4, r4d_rad_dsa_token_score_h4, nullptr, nullptr, nullptr, r4d_shape_dsa_token_score),
+ROW_DEV_NOTUNE("dsa_token_select_nemo_i32", "dsa_token_select", "attn",
+    "deterministic top-2048 token selection, batched compaction (window 0)",
+    "topk 2048, window 0, block_size>=1; causal remote union window",
+    "f32 scores, i32 tables & positions, i32 slots & length",
+    R4D_PRIO_ONLY + 1, cDsaTokenSelectNemo, r4d_rad_dsa_token_select_nemo, r4d_rad_dsa_token_select_nemo_scratch, nullptr, nullptr, r4d_shape_dsa_token_select),
 ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
     "sparse MQA over per-row token slots, distinct K and V, no positions: 16 heads a workgroup on WMMA over 16-key LDS tiles; split over the slot list at <= 16 rows",
     "head_dim=256, one K/V head [K | V] (kv_store at n_head_kv 1), heads 1..64, block_size>=1",
