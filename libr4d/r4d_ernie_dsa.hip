@@ -1505,16 +1505,15 @@ static int select_split_launch(const RadArgs* a, RadStream s, const float* score
                     cmax, topk, slots, length, o_ld, len_s);
 }
 
+/* The engine sizes scratch from the op's params alone (no tensors), so this is sized for the
+ * largest table the split serves: kSpMaxChunks chunks, 1M tokens. The launch takes the split only
+ * when the scratch it got covers the table's own chunk count; a longer table takes the batched
+ * kernel. */
+constexpr long kSpMaxChunks = (1l << 20) / kSpChunk;
 extern "C" int64_t r4d_rad_dsa_token_select_nemo_scratch(const RadArgs* a) {
-    const RadTensor* bt  = r4d_opt(a, 1);
-    const RadTensor* pos = r4d_opt(a, 2);
-    const long bs = (long)r4d_geti_or(a, "block_size", 0);
-    if (!bt || !pos || bt->rank != 2 || pos->rank != 1 || bs < 1) return 0;
-    long M = (long)pos->shape[0];
-    const long Mp = (long)r4d_geti_or(a, "M", M);
-    if (Mp < M) M = Mp;
-    if (M < 1 || !sel_split(M, (long)bt->shape[1], bs, 0)) return 0;
-    return (int64_t)M * sp_stride(sp_cmax((long)bt->shape[1], bs)) * 4;
+    const long M = (long)r4d_geti_or(a, "M", 0);
+    if (M < 1 || M > 64) return 0;
+    return (int64_t)M * sp_stride(kSpMaxChunks) * 4;
 }
 
 static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
