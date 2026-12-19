@@ -89,7 +89,7 @@ struct MoeRig {
     int declare(RadBuilder* b, const Geom& geom, int n = 1, int64_t rows = 0,
                 bool combine = true) {
         g = geom;
-        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s, g.world, g.rank, &cfg));
+        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s, g.world, g.rank, nullptr, &cfg));
         cfg.rows = rows;
         cfg.combine = combine;
         RAD_ARCH_TRY(in.declare(b, nm, g));
@@ -348,7 +348,21 @@ TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
     /* 512 experts do not split evenly over three ranks. */
     NemoChonkFfnShape s;
     NemoChonkMoe::Config c;
-    CHECK_EQ(NemoChonkMoe::expert_window(s, 3, 0, &c), RAD_E_UNSUPPORTED);
+    CHECK_EQ(NemoChonkMoe::expert_window(s, 3, 0, nullptr, &c), RAD_E_UNSUPPORTED);
+    /* expert-split: uneven even counts summing to 512 give each rank its own run, so a larger
+     * card can hold more whole experts; a list that does not sum, or an odd count, is refused. */
+    REQUIRE_EQ(NemoChonkMoe::expert_window(s, 2, 0, "160,352", &c), RAD_OK);
+    CHECK_EQ(c.n_expert, 160);
+    CHECK_EQ(c.expert_base, 0);
+    REQUIRE_EQ(NemoChonkMoe::expert_window(s, 2, 1, "160,352", &c), RAD_OK);
+    CHECK_EQ(c.n_expert, 352);
+    CHECK_EQ(c.expert_base, 160);
+    CHECK_EQ(NemoChonkMoe::expert_window(s, 2, 0, "160,350", &c), RAD_E_UNSUPPORTED);
+    CHECK_EQ(NemoChonkMoe::expert_window(s, 2, 0, "161,351", &c), RAD_E_UNSUPPORTED);
+    /* Three ranks need not divide 512 once the counts are given. */
+    REQUIRE_EQ(NemoChonkMoe::expert_window(s, 3, 2, "170,170,172", &c), RAD_OK);
+    CHECK_EQ(c.n_expert, 172);
+    CHECK_EQ(c.expert_base, 340);
 }
 
 TEST(mistrallarge5_dense_is_bf16_w1_clamped_relu2_in_f32_and_w2) {
