@@ -563,7 +563,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     if ((s.n_gdp && s.gdp.n_head_all % world) ||
-        ((s.n_moe || (s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
+        ((s.n_moe || (s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world &&
+         !(ctx->expert_split && *ctx->expert_split))) {
         fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads or %lld routed experts do not "
                         "split over %d ranks\n", (long long)s.gdp.n_head_all,
                 (long long)s.moe.experts, world);
@@ -586,7 +587,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.moe_shape = s.moe;
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
     if (s.n_moe || m.want_mtp)
-        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
+        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, ctx->expert_split, &m.moe_cfg));
     /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE. */
     m.moe_cfg.combine = false;
 

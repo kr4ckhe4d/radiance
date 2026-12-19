@@ -85,6 +85,7 @@
 
 #include <arch/rad_linear.h>
 #include <arch/rad_block_moe_q.h>
+#include <arch/rad_expert_split.h>
 
 #include <cmath>
 #include <cstdio>
@@ -284,16 +285,25 @@ struct NemoChonkMoe {
         return RAD_OK;
     }
 
-    /* This rank's even share of whole experts at `world` ranks, or an error naming why not. */
-    static int expert_window(const NemoChonkFfnShape& s, int world, int rank, Config* c) {
+    /* This rank's whole experts at `world` ranks: an even share, or its count from `split` (the
+     * `expert-split` setting, rad_expert_split.h) so a larger card can hold more of
+     * them. Counts are even, as MoeQ's two parity tables need. An error names why not. */
+    static int expert_window(const NemoChonkFfnShape& s, int world, int rank, const char* split,
+                             Config* c) {
         if (!c || world < 1 || rank < 0 || rank >= world) return RAD_E_INVAL;
-        if (s.experts % world) {
-            fprintf(stderr, "radiance: mistrallarge5: %lld experts do not split evenly over %d ranks\n",
-                    (long long)s.experts, world);
+        bool given = false;
+        if (!rad_expert_split(s.experts, world, rank, 2, split, &c->n_expert, &c->expert_base,
+                              &given)) {
+            if (given)
+                fprintf(stderr, "radiance: mistrallarge5: expert-split %s does not split %lld "
+                                "experts over %d ranks (one even count a rank, comma-separated, "
+                                "summing to %lld)\n", split, (long long)s.experts, world,
+                        (long long)s.experts);
+            else
+                fprintf(stderr, "radiance: mistrallarge5: %lld experts do not split evenly over "
+                                "%d ranks\n", (long long)s.experts, world);
             return RAD_E_UNSUPPORTED;
         }
-        c->n_expert = s.experts / world;
-        c->expert_base = (int64_t)rank * c->n_expert;
         return RAD_OK;
     }
 
