@@ -171,6 +171,10 @@ struct MoeQ {
          * routing weight scales each partial and the all-reduce sums them. Rounding differs (two
          * partial sums), so this is checked by agreement, not bytes. */
         int64_t ff_lo[2] = { 0, 0 }, ff_hi[2] = { 0, 0 };
+        /* Above 0, ungated per-expert experts are zero-padded to this intermediate width at
+         * conversion: up_proj's rows and down_proj's columns (Nemotron Cascade 3's 1856 to 1920,
+         * whole 128-column blocks). Exact for relu^2: the extra activations are zero. */
+        int64_t pad_ff = 0;
         /* Or by number mod 4 when four ranks split each expert: expert e's columns
          * [ff_lo4[e % 4], ff_hi4[e % 4]), served by `moe_gemm_q_mod4`, taking precedence over the
          * parity slices. hi 0 offers none.
@@ -926,6 +930,9 @@ inline int moe_map_gate_up(RadBuilder* b, Names& nm, const MoeQ::Src& src, const
     if (src.experts_gate && src.experts_up)
         return map_slice_concat(b, guw, {src.experts_gate, src.experts_up}, (int)ge);
     /* Ungated experts (Nemotron-H) have no gate_proj: the first GEMM is up_proj alone. */
+    if (ungated && src.cfg.pad_ff > 0)
+        return map_pad(b, guw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up), 0,
+                       src.cfg.pad_ff);
     if (ungated) return map_copy(b, guw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up));
     return map_concat(b, guw, {nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_gate),
                                 nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up)});
@@ -936,6 +943,9 @@ inline int moe_map_expert(RadBuilder* b, Names& nm, const MoeQ::Src& src, const 
     if (gate_up) RAD_ARCH_TRY(moe_map_gate_up(b, nm, src, guw, ge, src.cfg.ungated));
     if (src.experts_gate_up || src.experts_gate)
         return map_slice(b, dnw, src.experts_down, (int)ge);
+    if (src.cfg.ungated && src.cfg.pad_ff > 0)
+        return map_pad(b, dnw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_down), 1,
+                       src.cfg.pad_ff);
     return map_copy(b, dnw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_down));
 }
 
